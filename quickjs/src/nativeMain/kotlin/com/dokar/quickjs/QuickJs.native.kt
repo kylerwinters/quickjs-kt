@@ -787,7 +787,6 @@ actual class QuickJs private constructor(
                     val jobsToCancel = jobsMutex.withLockSync {
                         if (promise != null) {
                             evaluation?.let { session.evaluations.remove(it.promiseId) }
-                            activePromises.remove(promise)
                         }
                         if (isRoot) {
                             asyncJobs.filter { it.session === session && it.job.isActive }
@@ -798,9 +797,17 @@ actual class QuickJs private constructor(
                     }
                     jobsToCancel.forEach { it.cancel() }
                     jsMutex.withLock {
+                        // The promise is freed by whoever takes it out of activePromises:
+                        // this evaluation, or close(), which frees all it finds there. So it
+                        // is taken out only here, with the engine in hand. Taken out before,
+                        // a close() that came in between found nothing to free, and this
+                        // evaluation then found the engine closed and freed nothing either.
+                        // A promise that is never freed keeps the whole runtime allocated.
+                        val mine = promise != null &&
+                                jobsMutex.withLockSync { activePromises.remove(promise) }
+                        if (mine) promise?.free(context)
                         if (!isClosed) {
                             qjs_free_value(context, qjs_get_exception(context))
-                            promise?.free(context)
                             // No async call outlives its evaluation: the ones that are not
                             // settled by now were abandoned with their jobs
                             if (isRoot) releaseAsyncCalls()
