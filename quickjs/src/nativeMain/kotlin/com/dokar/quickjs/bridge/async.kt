@@ -104,6 +104,24 @@ internal value class JsPromise(
     }
 }
 
+/**
+ * A call of an async function that is not settled yet: its promise and the functions that
+ * resolve and reject it. The call is its own handle, so one that is over cannot be mistaken
+ * for another.
+ */
+@OptIn(ExperimentalForeignApi::class)
+internal class AsyncCall(
+    val promise: JsPromise,
+    val resolveFunc: CValue<QJSValue>,
+    val rejectFunc: CValue<QJSValue>,
+) {
+    fun free(context: CPointer<JSContext>) {
+        promise.free(context)
+        qjs_free_value(context, resolveFunc)
+        qjs_free_value(context, rejectFunc)
+    }
+}
+
 internal sealed interface ExecuteJobResult {
     data object Success : ExecuteJobResult
     data object NoJobs : ExecuteJobResult

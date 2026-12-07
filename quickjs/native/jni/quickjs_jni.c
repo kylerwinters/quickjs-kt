@@ -225,15 +225,10 @@ Java_com_dokar_quickjs_QuickJs_releaseGlobals(JNIEnv *env, jobject this, jlong c
 
     Globals *globals = globals_from_ptr(env, globals_ptr);
 
-    cvector_vector_type(JSValue)created_js_functions = globals->created_js_functions;
-    if (created_js_functions != NULL) {
-        size_t size = cvector_size(created_js_functions);
-        for (uint32_t i = 0; i < size; i++) {
-            JSValue item = created_js_functions[i];
-            JS_FreeValue(context, item);
-        }
-        cvector_free(created_js_functions);
-    }
+    // Free the async calls that are still pending
+    release_async_calls(context, globals);
+    cvector_free(globals->async_calls);
+    cvector_free(globals->free_async_calls);
 
     // Check and free js values that are used by bindings
     cvector_vector_type(JSValue)managed_js_values = globals->managed_js_values;
@@ -931,10 +926,33 @@ Java_com_dokar_quickjs_QuickJs_evaluateBytecode(JNIEnv *env, jobject this, jlong
 }
 
 /**
+ * Report an async call that cannot be completed: its promise cannot be settled, or it is settled
+ * but QuickJS has no memory to queue the job that tells the script. Kotlin gets it as an unhandled
+ * rejection of the promise, so the evaluation ends with the error instead of waiting for ever.
+ * The call stays until then, which keeps the identity of the promise valid.
+ */
+static void fail_async_call(JNIEnv *env, JSContext *context, Globals *globals, AsyncCall *call) {
+    // The reason is the pending Java exception, or else the pending JS exception, which is null
+    // when QuickJS has no memory for an error either
+    if (!(*env)->ExceptionCheck(env) && !check_js_context_exception(env, context)) {
+        jni_throw_qjs_exception(env, "Cannot complete the call of an async function.");
+    }
+    jthrowable reason = try_catch_java_exceptions(env);
+    jlong promise_id = (jlong) (uintptr_t) JS_VALUE_GET_PTR(call->promise);
+    (*env)->CallVoidMethod(env, globals->global_object_refs[0],
+                           method_quick_js_set_unhandled_promise_rejection(env),
+                           promise_id, reason);
+    if (reason != NULL) {
+        (*env)->DeleteLocalRef(env, reason);
+    }
+}
+
+/**
  * Call a JavaScript function.
  *
  * Promise resolve() and reject() handles are passed as the first two parameters to onCallFunction.
- * Other functions not currently supported.
+ * Other functions not currently supported. The call settles the promise of an async call, which
+ * is then released: a handle of a call that is over does nothing.
  */
 JNIEXPORT void JNICALL
 Java_com_dokar_quickjs_QuickJs_invokeJsFunction(JNIEnv *env,
@@ -948,35 +966,24 @@ Java_com_dokar_quickjs_QuickJs_invokeJsFunction(JNIEnv *env,
         return;
     }
 
-    if (handle < 0) {
-        jni_throw_qjs_exception(env, "Invalid handle: %ld", handle);
-        return;
-    }
-
     Globals *globals = globals_from_ptr(env, globals_ptr);
     if (globals == NULL) {
         return;
     }
 
-    if (globals->created_js_functions == NULL) {
-        jni_throw_qjs_exception(env, "Function not found.");
-        return;
-    }
-
-    size_t size = cvector_size(globals->created_js_functions);
-    uint64_t index = (uint64_t) handle;
-    if (index >= size) {
-        jni_throw_qjs_exception(env, "Invalid handle: %ld", handle);
-        return;
-    }
-
-    JSValue func = globals->created_js_functions[index];
-    if (!JS_IsFunction(context, func)) {
-        jni_throw_qjs_exception(env, "Can't get a valid function.");
-        return;
-    }
-
     pthread_mutex_lock(&globals->js_mutex);
+
+    AsyncCall *call = find_async_call(globals, handle);
+    if (call == NULL) {
+        pthread_mutex_unlock(&globals->js_mutex);
+        return;
+    }
+
+    // The reject handle of a call is its resolve handle plus one. The functions are not
+    // referenced again here: the call keeps them until it is released, which is below
+    int is_reject = (int) (handle & 1);
+    JSValue reject = call->reject;
+    JSValue func = is_reject ? reject : call->resolve;
 
     JS_UpdateStackTop(JS_GetRuntime(context));
 
@@ -987,11 +994,28 @@ Java_com_dokar_quickjs_QuickJs_invokeJsFunction(JNIEnv *env,
         jobject element = (*env)->GetObjectArrayElement(env, args, i);
         JSValue item = jobject_to_js_value(env, context, NULL, element);
         if (JS_IsException(item)) {
-            // Mapping has failed, cleanup and return
+            // Mapping has failed, cleanup
             for (int j = 0; j < i; ++j) {
                 JS_FreeValue(context, argv[j]);
             }
             (*env)->DeleteLocalRef(env, element);
+
+            if (JS_HasException(context)) {
+                // The value cannot be passed to JavaScript: reject the promise with the reason
+                func = reject;
+                argv[0] = JS_GetException(context);
+                argc = 1;
+                break;
+            }
+
+            // A Java error. The caller rejects the promise with it, unless that is what failed
+            if (!is_reject) {
+                if (!(*env)->ExceptionCheck(env)) {
+                    jni_throw_qjs_exception(env, "Cannot map the result of an async function.");
+                }
+            } else if ((call = find_async_call(globals, handle)) != NULL) {
+                fail_async_call(env, context, globals, call);
+            }
 
             pthread_mutex_unlock(&globals->js_mutex);
 
@@ -1011,6 +1035,35 @@ Java_com_dokar_quickjs_QuickJs_invokeJsFunction(JNIEnv *env,
     // Do nothing with the result
     JS_FreeValue(context, result);
 
+    // Mapping and the call may have run JavaScript, which may have moved the calls
+    call = find_async_call(globals, handle);
+    if (call != NULL) {
+        if (JS_HasException(context)) {
+            fail_async_call(env, context, globals, call);
+        } else {
+            release_async_call(context, globals, call);
+        }
+    }
+
+    pthread_mutex_unlock(&globals->js_mutex);
+}
+
+/**
+ * Release the async calls that are still pending, when their evaluation ends.
+ */
+JNIEXPORT void JNICALL
+Java_com_dokar_quickjs_QuickJs_releaseAsyncCalls(JNIEnv *env,
+                                                 jobject this,
+                                                 jlong context_ptr,
+                                                 jlong globals_ptr) {
+    JSContext *context = context_from_ptr(env, context_ptr);
+    Globals *globals = globals_from_ptr(env, globals_ptr);
+    if (context == NULL || globals == NULL) {
+        return;
+    }
+
+    pthread_mutex_lock(&globals->js_mutex);
+    release_async_calls(context, globals);
     pthread_mutex_unlock(&globals->js_mutex);
 }
 

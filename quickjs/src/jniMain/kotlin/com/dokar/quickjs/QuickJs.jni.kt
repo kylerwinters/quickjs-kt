@@ -200,6 +200,7 @@ suspend fun <T> QuickJs.evaluate(
  * │ finally                                      │
  * │ • Release result handle                      │
  * │ • Cancel active jobs & clear pending queue   │
+ * │ • Release async calls that are still pending │
  * └──────────────────────────────────────────────┘
  * ```
  */
@@ -591,15 +592,18 @@ actual class QuickJs private constructor(
                         }
                     }
                     jobsToCancel.forEach { it.cancel() }
-                    if (handle != null || clearJobs) {
-                        jsMutex.withLock {
-                            if (!isClosed) {
-                                if (handle != null) {
-                                    releaseEvaluateResult(context, globals, handle)
-                                }
-                                if (clearJobs) {
-                                    clearPendingJobs(runtime, globals, maxStackSize)
-                                }
+                    jsMutex.withLock {
+                        if (!isClosed) {
+                            if (handle != null) {
+                                releaseEvaluateResult(context, globals, handle)
+                            }
+                            if (isRoot) {
+                                // No async call outlives its evaluation: the ones that are
+                                // not settled by now were abandoned with their jobs
+                                releaseAsyncCalls(context, globals)
+                            }
+                            if (clearJobs) {
+                                clearPendingJobs(runtime, globals, maxStackSize)
                             }
                         }
                     }
@@ -1209,6 +1213,8 @@ actual class QuickJs private constructor(
         handle: Long,
         args: Array<Any?>?,
     )
+
+    private external fun releaseAsyncCalls(context: Long, globals: Long)
 
     @Throws(QuickJsException::class)
     private external fun executePendingJob(context: Long, globals: Long): Boolean

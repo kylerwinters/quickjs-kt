@@ -23,6 +23,7 @@ import quickjs.qjs_define_property_value
 import quickjs.qjs_dup_value
 import quickjs.qjs_free_value
 import quickjs.qjs_get_global_object
+import quickjs.qjs_is_exception
 import quickjs.qjs_new_big_int64
 import quickjs.qjs_new_c_function_data
 import quickjs.qjs_new_promise_capability
@@ -146,16 +147,23 @@ private fun invokeAsyncFunction(
 
     val functions = allocArray<QJSValue>(2)
     val promise = qjs_new_promise_capability(ctx, functions)
+    if (qjs_is_exception(promise) == 1) {
+        // Out of memory: there is no promise to return, so the host function is not started
+        return@memScoped quickJs.checkInterruptResult(ctx, promise)
+    }
 
-    val resolveFunc = functions[0].readValue()
-    val rejectFunc = functions[1].readValue()
+    // The call keeps its own reference to the promise, the script gets the other one
+    val call = AsyncCall(
+        promise = JsPromise(qjs_dup_value(ctx, promise)),
+        resolveFunc = functions[0].readValue(),
+        rejectFunc = functions[1].readValue(),
+    )
+    // Kept until the call is settled, or its evaluation ends
+    quickJs.addAsyncCall(call)
 
-    // Free these functions when closing
-    quickJs.addManagedJsValues(resolveFunc, rejectFunc, promise)
-
+    // The call takes the place of the resolve and reject handles of the JNI bridge
     val args: Array<Any?> = Array(2 + argc) { null }
-    args[0] = resolveFunc
-    args[1] = rejectFunc
+    args[0] = call
 
     try {
         val invokeArgs = Array(argc) { argv!![it].readValue().toKtValue(ctx) }
@@ -169,9 +177,12 @@ private fun invokeAsyncFunction(
             args = args
         )
     } catch (e: Throwable) {
+        // The host function was not started, nobody is going to settle the call
+        quickJs.releaseAsyncCall(call)
+        qjs_free_value(ctx, promise)
         qjs_throw(ctx, ktErrorToJsError(ctx, e))
         return@memScoped quickJs.checkInterruptResult(ctx, JsException())
     }
 
-    quickJs.checkInterruptResult(ctx, qjs_dup_value(ctx, promise))
+    quickJs.checkInterruptResult(ctx, promise)
 }

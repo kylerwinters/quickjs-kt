@@ -7,6 +7,22 @@
 #include "jni.h"
 
 /**
+ * A call of an async function that is not settled yet: its promise and the functions that
+ * resolve and reject it.
+ */
+typedef struct {
+    JSValue promise;
+    /** JS_UNDEFINED when the slot is free. */
+    JSValue resolve;
+    JSValue reject;
+    /**
+     * Number of calls the slot has held before. It is part of the handles of a call, so they
+     * are refused once the call is over, also when the slot holds another call by then.
+     */
+    uint32_t generation;
+} AsyncCall;
+
+/**
  * Global objects for the wrapped runtime.
  */
 typedef struct {
@@ -47,9 +63,14 @@ typedef struct {
      */
     cvector_vector_type(JSValue)defined_js_objects;
     /**
-     * Promise resolve/reject functions.
+     * Calls of async functions that are not settled yet. A call is released when it is
+     * settled, or when its evaluation ends, and its slot is used again.
      */
-    cvector_vector_type(JSValue)created_js_functions;
+    cvector_vector_type(AsyncCall)async_calls;
+    /**
+     * Indices of the free slots of async_calls.
+     */
+    cvector_vector_type(uint32_t)free_async_calls;
     /**
      * Global JNI refs.
      */

@@ -5,6 +5,7 @@ import com.dokar.quickjs.binding.Binding
 import com.dokar.quickjs.binding.FunctionBinding
 import com.dokar.quickjs.binding.JsObjectHandle
 import com.dokar.quickjs.binding.ObjectBinding
+import com.dokar.quickjs.bridge.AsyncCall
 import com.dokar.quickjs.bridge.ExecuteJobResult
 import com.dokar.quickjs.bridge.JsPromise
 import com.dokar.quickjs.bridge.compile
@@ -143,6 +144,7 @@ import kotlin.reflect.typeOf
  * │ finally                                      │
  * │ • Free result promise                        │
  * │ • Cancel active jobs & clear pending queue   │
+ * │ • Release async calls that are still pending │
  * └──────────────────────────────────────────────┘
  * ```
  */
@@ -182,6 +184,12 @@ actual class QuickJs private constructor(
     private val nativeCloseHandlers = mutableListOf<(QuickJsNativeContext) -> Unit>()
 
     private val managedJsValues = mutableListOf<CValue<QJSValue>>()
+
+    /**
+     * Calls of async functions that are not settled yet. A call is released when it is settled,
+     * or when its evaluation ends. Guarded by [jsMutex].
+     */
+    private val asyncCalls = mutableSetOf<AsyncCall>()
 
     private val modules = mutableListOf<ByteArray>()
     private var resolvingModuleNames: LinkedHashSet<String>? = null
@@ -493,6 +501,7 @@ actual class QuickJs private constructor(
             }
             nativeCloseHandlers.clear()
             promisesToFree.forEach { it.free(context) }
+            releaseAsyncCalls()
             managedJsValues.forEach { qjs_free_value(context, it) }
             managedJsValues.clear()
             // Dispose stable refs
@@ -525,7 +534,6 @@ actual class QuickJs private constructor(
     }
 
     /** Bridges a JS async binding call to a Kotlin coroutine, signaling progress on completion. */
-    @Suppress("UNCHECKED_CAST")
     internal actual fun invokeAsyncFunction(
         args: Array<Any?>,
         block: suspend (bindingArgs: Array<Any?>) -> Any?
@@ -533,15 +541,14 @@ actual class QuickJs private constructor(
         if (isClosed) return
         val session = currentEvaluationSession
             ?: qjsError("Async function was invoked outside an evaluation.")
-        val resolveFunc = args[0] as CValue<QJSValue>
-        val rejectFunc = args[1] as CValue<QJSValue>
+        val call = args[0] as AsyncCall
         val job = coroutineScope.launch(context = session, start = CoroutineStart.LAZY) {
             try {
                 val result = block(args.sliceArray(2..<args.size))
                 jsMutex.withLock {
                     if (isClosed || !isActive || pollInterrupt()) return@withLock
                     withEvaluationSession(session) {
-                        context.invokeJsFunction(resolveFunc, arrayOf(result))
+                        settleAsyncCall(call, result, isRejection = false)
                     }
                 }
                 signalRuntimeProgress()
@@ -549,7 +556,7 @@ actual class QuickJs private constructor(
                 jsMutex.withLock {
                     if (isClosed || !isActive || pollInterrupt()) return@withLock
                     withEvaluationSession(session) {
-                        context.invokeJsFunction(rejectFunc, arrayOf(e))
+                        settleAsyncCall(call, e, isRejection = true)
                     }
                 }
                 signalRuntimeProgress()
@@ -739,13 +746,14 @@ actual class QuickJs private constructor(
                         }
                     }
                     jobsToCancel.forEach { it.cancel() }
-                    if (promise != null || clearJobs) {
-                        jsMutex.withLock {
-                            if (!isClosed) {
-                                qjs_free_value(context, qjs_get_exception(context))
-                                promise?.free(context)
-                                if (clearJobs) clearInterruptedRuntime()
-                            }
+                    jsMutex.withLock {
+                        if (!isClosed) {
+                            qjs_free_value(context, qjs_get_exception(context))
+                            promise?.free(context)
+                            // No async call outlives its evaluation: the ones that are not
+                            // settled by now were abandoned with their jobs
+                            if (isRoot) releaseAsyncCalls()
+                            if (clearJobs) clearInterruptedRuntime()
                         }
                     }
                 }
@@ -909,6 +917,45 @@ actual class QuickJs private constructor(
 
     internal fun addManagedJsValues(vararg value: CValue<QJSValue>) {
         managedJsValues.addAll(value)
+    }
+
+    internal fun addAsyncCall(call: AsyncCall) {
+        asyncCalls.add(call)
+    }
+
+    /** Frees [call], unless it is over already. Must be called with [jsMutex] held. */
+    internal fun releaseAsyncCall(call: AsyncCall) {
+        if (asyncCalls.remove(call)) call.free(context)
+    }
+
+    /** Frees the async calls that are still pending. Must be called with [jsMutex] held. */
+    private fun releaseAsyncCalls() {
+        val calls = asyncCalls.toList()
+        asyncCalls.clear()
+        calls.forEach { it.free(context) }
+    }
+
+    /**
+     * Settles the promise of [call] and releases the call. Does nothing if the call is over
+     * already. Must be called with [jsMutex] held.
+     */
+    private fun settleAsyncCall(call: AsyncCall, value: Any?, isRejection: Boolean) {
+        if (call !in asyncCalls) return
+        val func = if (isRejection) call.rejectFunc else call.resolveFunc
+        try {
+            context.invokeJsFunction(func, arrayOf(value))
+        } catch (e: Throwable) {
+            // A result that cannot be passed to JavaScript: the caller rejects the promise
+            // with the reason
+            if (!isRejection && call.promise.isPending(context)) throw e
+            // The promise cannot be settled, or it is settled but QuickJS has no memory to
+            // queue the job that tells the script. Report it as an unhandled rejection, so the
+            // evaluation ends with the error instead of waiting for ever. The call stays until
+            // then, which keeps the identity of the promise valid.
+            setUnhandledPromiseRejection(call.promise.identity, e)
+            return
+        }
+        releaseAsyncCall(call)
     }
 
     internal fun onCallBindingGetter(

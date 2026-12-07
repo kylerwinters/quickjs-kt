@@ -29,4 +29,20 @@ void define_js_function(JNIEnv *env, JSContext *context,
                         jstring name,
                         jboolean is_async);
 
+/**
+ * Find the pending async call that a resolve or reject handle belongs to. Returns NULL if the
+ * call is over: its handles are not valid anymore.
+ */
+AsyncCall *find_async_call(Globals *globals, int64_t handle);
+
+/**
+ * Free the promise and the resolving functions of a pending async call, and its slot.
+ */
+void release_async_call(JSContext *context, Globals *globals, AsyncCall *call);
+
+/**
+ * Release all pending async calls.
+ */
+void release_async_calls(JSContext *context, Globals *globals);
+
 #endif //QJS_KT_JS_BINDING_BRIDGE_H

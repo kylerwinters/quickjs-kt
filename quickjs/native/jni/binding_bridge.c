@@ -280,6 +280,72 @@ function_invoke(JSContext *context, JSValueConst this_val, int argc, JSValueCons
                                       result);
 }
 
+/**
+ * Keep the promise of an async call and its resolving functions until the call is over.
+ *
+ * Returns the handle of the resolve function: the generation of the slot in the high half and
+ * twice its index in the low half. The handle of the reject function is the next number.
+ */
+static int64_t add_async_call(Globals *globals, JSValue promise, JSValue *resolving_functions) {
+    uint32_t index;
+    size_t free_count = cvector_size(globals->free_async_calls);
+    if (free_count > 0) {
+        index = globals->free_async_calls[free_count - 1];
+        cvector_pop_back(globals->free_async_calls);
+    } else {
+        index = cvector_size(globals->async_calls);
+        AsyncCall free_call = {JS_UNDEFINED, JS_UNDEFINED, JS_UNDEFINED, 0};
+        cvector_push_back(globals->async_calls, free_call);
+    }
+    AsyncCall *call = &globals->async_calls[index];
+    call->promise = promise;
+    call->resolve = resolving_functions[0];
+    call->reject = resolving_functions[1];
+    return (int64_t) (((uint64_t) call->generation << 32) | ((uint64_t) index << 1));
+}
+
+AsyncCall *find_async_call(Globals *globals, int64_t handle) {
+    uint64_t index = ((uint64_t) handle & UINT32_MAX) >> 1;
+    uint32_t generation = (uint32_t) ((uint64_t) handle >> 32);
+    if (index >= cvector_size(globals->async_calls)) {
+        return NULL;
+    }
+    AsyncCall *call = &globals->async_calls[index];
+    if (call->generation != generation || JS_IsUndefined(call->resolve)) {
+        return NULL;
+    }
+    return call;
+}
+
+void release_async_call(JSContext *context, Globals *globals, AsyncCall *call) {
+    // The slot is given up first: freeing a value can run code of the engine, and none of it
+    // must find a slot that is half released
+    JSValue promise = call->promise;
+    JSValue resolve = call->resolve;
+    JSValue reject = call->reject;
+    call->promise = JS_UNDEFINED;
+    call->resolve = JS_UNDEFINED;
+    call->reject = JS_UNDEFINED;
+    call->generation++;
+    // A slot that has used all its generations is retired, its handles would repeat
+    if (call->generation != 0) {
+        cvector_push_back(globals->free_async_calls, (uint32_t) (call - globals->async_calls));
+    }
+    JS_FreeValue(context, promise);
+    JS_FreeValue(context, resolve);
+    JS_FreeValue(context, reject);
+}
+
+void release_async_calls(JSContext *context, Globals *globals) {
+    size_t size = cvector_size(globals->async_calls);
+    for (uint32_t i = 0; i < size; i++) {
+        AsyncCall *call = &globals->async_calls[i];
+        if (!JS_IsUndefined(call->resolve)) {
+            release_async_call(context, globals, call);
+        }
+    }
+}
+
 JSValue async_function_invoke(JSContext *context, JSValueConst this_val,
                               int argc, JSValueConst *argv, int magic,
                               JSValue *func_data) {
@@ -313,16 +379,18 @@ JSValue async_function_invoke(JSContext *context, JSValueConst this_val,
         return JS_EXCEPTION;
     }
 
-    // Handles are the indices
-    int64_t resolve_handle = cvector_size(globals->created_js_functions);
-    int64_t reject_handle = resolve_handle + 1;
-
     JSValue promise_functions[2];
     JSValue promise = JS_NewPromiseCapability(context, promise_functions);
+    if (JS_IsException(promise)) {
+        // Out of memory: there is no promise to return, so the host function is not started
+        JS_FreeCString(context, function_name);
+        return qjs_interrupt_check_result(context, globals->interrupt_state, promise);
+    }
 
-    cvector_push_back(globals->managed_js_values, promise);
-    cvector_push_back(globals->created_js_functions, promise_functions[0]);
-    cvector_push_back(globals->created_js_functions, promise_functions[1]);
+    // The call keeps its own reference to the promise, the script gets the other one
+    int64_t resolve_handle = add_async_call(globals, JS_DupValue(context, promise),
+                                            promise_functions);
+    int64_t reject_handle = resolve_handle + 1;
 
     // Call java function
     JSValue result = jni_invoke_async_function(context, call_host, object_handle,
@@ -333,17 +401,19 @@ JSValue async_function_invoke(JSContext *context, JSValueConst this_val,
     JS_FreeCString(context, function_name);
 
     if (JS_IsException(result)) {
-        // Error!
+        // Error! The host function was not started, nobody is going to settle the call
+        AsyncCall *call = find_async_call(globals, resolve_handle);
+        if (call != NULL) {
+            release_async_call(context, globals, call);
+        }
+        JS_FreeValue(context, promise);
         return qjs_interrupt_check_result(context, globals->interrupt_state, result);
     } else {
         // Ignore the async return
         JS_FreeValue(context, result);
     }
 
-    // Return the promise directly will cause a GC error:
-    // void gc_decref_child(JSRuntime *, JSGCObjectHeader *): assertion "p->ref_count > 0" failed
-    return qjs_interrupt_check_result(context, globals->interrupt_state,
-                                      JS_DupValue(context, promise));
+    return qjs_interrupt_check_result(context, globals->interrupt_state, promise);
 }
 
 void define_async_js_function_on(JSContext *context,
