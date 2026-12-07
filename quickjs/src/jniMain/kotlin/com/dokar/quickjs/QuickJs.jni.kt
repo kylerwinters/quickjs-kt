@@ -37,6 +37,7 @@ import kotlin.concurrent.atomics.AtomicBoolean
 import kotlin.concurrent.atomics.ExperimentalAtomicApi
 import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
+import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.coroutines.coroutineContext
 import kotlin.reflect.KType
 import kotlin.reflect.typeOf
@@ -227,6 +228,16 @@ actual class QuickJs private constructor(
     private var resolvingModuleNames: LinkedHashSet<String>? = null
 
     private var evalException: Throwable? = null
+    /**
+     * The key of this instance's [EvaluationSession] in a coroutine context. Every instance has a
+     * key of its own. With one key for all instances, an evaluation started on this instance from
+     * inside an async function of another instance took that instance's session for its own and
+     * ran as a nested evaluation of it: cancelling its caller and the time limit did not interrupt
+     * it, its async functions were not cancelled with it, and its unhandled rejections failed the
+     * other instance's evaluation.
+     */
+    private val sessionKey = object : CoroutineContext.Key<EvaluationSession> {}
+
     private var currentEvaluationSession: EvaluationSession? = null
     private var currentEvaluation: EvaluationState? = null
 
@@ -484,7 +495,7 @@ actual class QuickJs private constructor(
     /** Coordinates evaluation, root-level locking, and interrupt/cancellation translation. */
     private suspend fun evalAndAwait(evalBlock: suspend () -> Long): Any? {
         ensureNotClosed()
-        val inheritedSession = coroutineContext[EvaluationSession]
+        val inheritedSession = coroutineContext[sessionKey]
         if (inheritedSession != null) {
             return try {
                 evalInSession(inheritedSession, isRoot = false, evalBlock)
@@ -506,13 +517,18 @@ actual class QuickJs private constructor(
             resetInterruptState(evaluationTimeoutMillis)
             // Cancellation alone can't stop busy JavaScript, so hook it up
             // to a native interrupt.
+            val session = EvaluationSession(sessionKey, coroutineContext.evaluationSessions())
             val interruptOnCancel = Job(coroutineContext.job)
             interruptOnCancel.invokeOnCompletion { cause ->
                 if (cause is CancellationException) {
                     requestInterruptIfOpen()
+                    // The async functions are cancelled here too, and not only at the end of the
+                    // evaluation: getting there needs this runtime's thread, and one of them may be
+                    // keeping it with a busy script of another runtime. Cancelling that async
+                    // function from here is what interrupts the script.
+                    cancelAsyncJobsOf(session)
                 }
             }
-            val session = EvaluationSession()
             try {
                 evalInSession(session, isRoot = true, evalBlock)
             } catch (e: QuickJsException) {
@@ -693,6 +709,14 @@ actual class QuickJs private constructor(
             }
         }
         nativeCleanupError?.let { throw it }
+    }
+
+    /** Cancels the async functions of [session] that are still running. May be called on any thread. */
+    private fun cancelAsyncJobsOf(session: EvaluationSession) {
+        val jobs = jobsMutex.withLockSync {
+            asyncJobs.filter { it.session === session && it.job.isActive }.map { it.job }
+        }
+        jobs.forEach { it.cancel() }
     }
 
     private fun requestInterruptIfOpen() {
@@ -891,7 +915,10 @@ actual class QuickJs private constructor(
         val session = currentEvaluationSession
             ?: qjsError("Async function was invoked outside an evaluation.")
         val (resolveHandle, rejectHandle) = promiseHandlesFromArgs(args)
-        val job = coroutineScope.launch(context = session, start = CoroutineStart.LAZY) {
+        val job = coroutineScope.launch(
+            context = session.outerSessions + session,
+            start = CoroutineStart.LAZY,
+        ) {
             try {
                 val result = block(args.sliceArray(2..<args.size))
                 jsMutex.withLock {
@@ -1265,7 +1292,11 @@ actual class QuickJs private constructor(
         var exception: Throwable? = null,
     )
 
-    private class EvaluationSession : AbstractCoroutineContextElement(Key) {
+    private class EvaluationSession(
+        key: CoroutineContext.Key<EvaluationSession>,
+        /** The sessions of the other instances that the evaluation of this session is nested in. */
+        val outerSessions: CoroutineContext,
+    ) : AbstractCoroutineContextElement(key) {
         val evaluations = mutableMapOf<Long, EvaluationState>()
         val unhandledRejections = linkedMapOf<Long, Throwable>()
 
@@ -1275,9 +1306,17 @@ actual class QuickJs private constructor(
          * time limit and no cancellation would apply to it any more. Guarded by [jsMutex].
          */
         var ended = false
-
-        companion object Key : CoroutineContext.Key<EvaluationSession>
     }
+
+    /**
+     * The sessions a context carries. Asked for at the start of a root evaluation, they are those
+     * of the other instances this evaluation is nested in. Its async functions run with them too,
+     * so that an evaluation they start on one of those instances is still found to be nested there.
+     */
+    private fun CoroutineContext.evaluationSessions(): CoroutineContext =
+        fold(EmptyCoroutineContext as CoroutineContext) { sessions, element ->
+            if (element is EvaluationSession) sessions + element else sessions
+        }
 
     actual companion object {
         private val preloadedClasses: Array<Class<*>> = arrayOf(
