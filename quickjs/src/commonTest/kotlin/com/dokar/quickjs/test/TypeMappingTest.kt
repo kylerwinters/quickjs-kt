@@ -186,6 +186,17 @@ class TypeMappingTest {
     }
 
     @Test
+    fun jsArrayOverTheLengthLimit() = runTest {
+        quickJs {
+            assertFailsWith<QuickJsException> {
+                evaluate<Any?>("new Array(16777217)")
+            }.also {
+                assertContains(it.message!!, "the limit is 16777216")
+            }
+        }
+    }
+
+    @Test
     fun jsArrayWithUnsupportedElement() = runTest {
         quickJs {
             assertFailsWith<QuickJsException> {
@@ -323,6 +334,22 @@ class TypeMappingTest {
     }
 
     @Test
+    fun jsCircularRefCollections() = runTest {
+        quickJs {
+            val values = listOf(
+                "var v = []; v.push([v]); v",
+                "var v = new Set(); v.add([v]); v",
+                "var v = new Map(); v.set(0, [v]); v",
+                "var v = []; v.push({ inner: new Set([v]) }); v",
+            )
+            for (value in values) {
+                assertFails(value) { evaluate<Any?>(value) }
+                    .also { assertContains(it.message!!, "circular reference") }
+            }
+        }
+    }
+
+    @Test
     fun ktCircularRefObjects() = runTest {
         quickJs {
             function("circularRefArray") {
@@ -421,6 +448,8 @@ class TypeMappingTest {
             }
 
             assertFails { evaluate<Any?>("nested()") }
+                .also { assertContains(it.message!!, "128 levels deep") }
+            assertFails { evaluate<Any?>("var v = 0; for (let i = 0; i < 129; i++) v = [v]; v") }
                 .also { assertContains(it.message!!, "128 levels deep") }
         }
     }

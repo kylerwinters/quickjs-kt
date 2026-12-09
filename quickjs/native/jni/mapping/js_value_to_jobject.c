@@ -2,12 +2,26 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include "js_value_to_jobject.h"
+#include "conversion_limits.h"
 #include "js_value_util.h"
 #include "jni_globals_generated.h"
 #include "exception_util.h"
 #include "log_util.h"
 #include "jni_types_util.h"
 #include "jni_string_util.h"
+
+/** The objects being converted on this thread: one that is found in here contains itself. */
+static __thread void *conversion_path[MAX_CONVERSION_DEPTH];
+static __thread int conversion_depth = 0;
+
+/** Where the current conversion begins on the path: a getter can start one inside another. */
+static __thread int conversion_start = 0;
+
+/** Set when a value is refused for a cycle, its depth or its size. */
+static __thread int conversion_refused = 0;
+
+/** Converts a value that is a part of the value being converted. */
+static jobject convert_inside(JNIEnv *env, JSContext *context, JSValue value);
 
 /** Creates a Java string with the shared UTF-8/WTF-8 decoding rules. */
 static jobject to_java_string(JNIEnv *env, const char *str, size_t length) {
@@ -173,19 +187,26 @@ jobjectArray to_java_list(JNIEnv *env, JSContext *context, JSValue value) {
         }
         return NULL;
     }
-    if (len < 0 || len > INT32_MAX) {
-        jni_throw_qjs_exception(env, "Invalid array length: %lld", (long long) len);
+    if (len < 0 || len > MAX_CONVERTED_ARRAY_LENGTH) {
+        conversion_refused = 1;
+        jni_throw_qjs_exception(env, "Invalid array length: %lld (the limit is %d)",
+                                (long long) len, MAX_CONVERTED_ARRAY_LENGTH);
         return NULL;
     }
     // Create a new java list
     jclass array_list_cls = cls_array_list(env);
     jmethodID array_list_constructor = method_array_list_init_with_capacity(env);
     jobject list = (*env)->NewObject(env, array_list_cls, array_list_constructor, (jint) len);
+    if (list == NULL) {
+        // No memory for a list of this length
+        conversion_refused = 1;
+        return NULL;
+    }
     jmethodID list_add_method = method_list_add(env);
     // Convert items
     for (i = 0; i < len; i++) {
         JSValue val = JS_GetPropertyUint32(context, value, i);
-        jobject item = js_value_to_jobject(env, context, val);
+        jobject item = convert_inside(env, context, val);
         JS_FreeValue(context, val);
         if ((*env)->ExceptionCheck(env)) {
             // The element cannot be converted: its error ends the conversion
@@ -222,7 +243,7 @@ jobject to_java_set(JNIEnv *env, JSContext *context, JSValue set) {
 
         JSValue key = JS_GetPropertyStr(context, entry, "value");
 
-        jobject java_key = js_value_to_jobject(env, context, key);
+        jobject java_key = convert_inside(env, context, key);
         if ((*env)->ExceptionCheck(env)) {
             (*env)->DeleteLocalRef(env, java_key);
             (*env)->DeleteLocalRef(env, java_set);
@@ -271,10 +292,10 @@ jobject to_java_map(JNIEnv *env, JSContext *context, JSValue map) {
         JSValue key = JS_GetPropertyUint32(context, entry_value, 0);
         JSValue val = JS_GetPropertyUint32(context, entry_value, 1);
 
-        jobject java_key = js_value_to_jobject(env, context, key);
+        jobject java_key = convert_inside(env, context, key);
         jobject java_val = (*env)->ExceptionCheck(env)
                            ? NULL
-                           : js_value_to_jobject(env, context, val);
+                           : convert_inside(env, context, val);
         if ((*env)->ExceptionCheck(env)) {
             (*env)->DeleteLocalRef(env, java_key);
             (*env)->DeleteLocalRef(env, java_val);
@@ -377,8 +398,9 @@ jobject object_to_java_js_object(JNIEnv *env, JSContext *context, JSValue value)
             const char *function_label = "[Function]";
             java_val = to_java_string(env, function_label, strlen(function_label));
         } else {
-            java_val = js_value_to_jobject(env, context, val);
-            jthrowable val_exception = try_catch_java_exceptions(env);
+            java_val = convert_inside(env, context, val);
+            // A refusal is not caught: the property must not be left out without an error
+            jthrowable val_exception = conversion_refused ? NULL : try_catch_java_exceptions(env);
             if (val_exception != NULL) {
                 (*env)->DeleteLocalRef(env, val_exception);
                 if (java_key != NULL) {
@@ -476,7 +498,7 @@ jobject try_handle_promise_result(JNIEnv *env, JSContext *context, JSValue promi
     }
 }
 
-jobject js_value_to_jobject(JNIEnv *env, JSContext *context, JSValue value) {
+static jobject convert_js_value(JNIEnv *env, JSContext *context, JSValue value) {
     int tag = JS_VALUE_GET_NORM_TAG(value);
 
     if (tag == JS_TAG_NULL || tag == JS_TAG_UNDEFINED || tag == JS_TAG_UNINITIALIZED) {
@@ -577,4 +599,39 @@ jobject js_value_to_jobject(JNIEnv *env, JSContext *context, JSValue value) {
     jni_throw_qjs_exception(env, "Unsupported js value type: %s, tag: %d", string, tag);
     JS_FreeCString(context, string);
     return NULL;
+}
+
+jobject js_value_to_jobject(JNIEnv *env, JSContext *context, JSValue value) {
+    int outer_start = conversion_start;
+    int outer_refused = conversion_refused;
+    conversion_start = conversion_depth;
+    conversion_refused = 0;
+    jobject result = convert_inside(env, context, value);
+    conversion_start = outer_start;
+    conversion_refused = outer_refused;
+    return result;
+}
+
+static jobject convert_inside(JNIEnv *env, JSContext *context, JSValue value) {
+    if (JS_VALUE_GET_TAG(value) != JS_TAG_OBJECT) {
+        return convert_js_value(env, context, value);
+    }
+    void *object = JS_VALUE_GET_PTR(value);
+    for (int i = conversion_start; i < conversion_depth; i++) {
+        if (conversion_path[i] == object) {
+            conversion_refused = 1;
+            jni_throw_qjs_exception(env, "Unable to map objects with circular reference.");
+            return NULL;
+        }
+    }
+    if (conversion_depth >= MAX_CONVERSION_DEPTH) {
+        conversion_refused = 1;
+        jni_throw_qjs_exception(env, "The value is nested more than %d levels deep.",
+                                MAX_CONVERSION_DEPTH);
+        return NULL;
+    }
+    conversion_path[conversion_depth++] = object;
+    jobject result = convert_js_value(env, context, value);
+    conversion_depth--;
+    return result;
 }
