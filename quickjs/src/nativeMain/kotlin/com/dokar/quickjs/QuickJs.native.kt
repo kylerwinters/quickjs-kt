@@ -80,7 +80,6 @@ import quickjs.qjs_promise_rejection_tracker_free
 import quickjs.qjs_promise_rejection_tracker_resume
 import quickjs.qjs_promise_rejection_tracker_suspend
 import quickjs.quickjs_version
-import kotlin.concurrent.Volatile
 import kotlin.concurrent.atomics.AtomicBoolean
 import kotlin.concurrent.atomics.ExperimentalAtomicApi
 import kotlin.coroutines.AbstractCoroutineContextElement
@@ -209,6 +208,9 @@ actual class QuickJs private constructor(
     private val jsMutex = Mutex()
     private val interruptMutex = Mutex()
     private val rootEvaluationMutex = Mutex()
+
+    /** Tells the other instances which evaluation holds [rootEvaluationMutex]: see [EvaluationWaits]. */
+    private val rootEvaluation = RootEvaluationLock()
     private val runtimeProgress = MutableStateFlow(0L)
 
     @PublishedApi
@@ -641,19 +643,82 @@ actual class QuickJs private constructor(
         crossinline block: () -> JsPromise
     ): Any? {
         ensureNotClosed()
-        val inheritedSession = coroutineContext[EvaluationSession]
-        if (inheritedSession != null) {
-            return try {
-                evalInSession(inheritedSession, isRoot = false, block)
-            } catch (e: QuickJsException) {
-                coroutineContext.ensureActive()
-                if (isClosed) throw CancellationException("Already closed.")
-                if (pollInterrupt()) {
-                    throw QuickJsInterruptedException(e.message)
+        // A host function of this instance goes on with its session. One of another instance makes
+        // a root evaluation here, with a time limit, an interrupt and a clean-up of its own.
+        val caller = coroutineContext[EvaluationSession]
+        if (caller != null && caller.owner === this) {
+            return evalNested(caller, block)
+        }
+        while (true) {
+            // Runs as a part of the root evaluation under way here when that one waits for the
+            // caller: see [EvaluationWaits]
+            val holder = if (caller == null) {
+                null
+            } else {
+                EvaluationWaits.waitOrJoin(caller.waitNode, rootEvaluation)
+            }
+            if (caller == null || holder == null) {
+                // The wait is taken back before another evaluation can hold this runtime
+                val waiting = caller?.waitNode
+                var noted = waiting != null
+                val waitOver = {
+                    if (noted && waiting != null) {
+                        noted = false
+                        EvaluationWaits.waitEnded(waiting, rootEvaluation)
+                    }
                 }
-                throw e
+                try {
+                    return evalRoot(block, waitOver)
+                } finally {
+                    // For an evaluation that did not get as far as holding the runtime
+                    waitOver()
+                }
+            }
+            val holderSession = holder.session as EvaluationSession
+            // The holder does not end before this evaluation, unless it has ended already
+            val letIn = holderSession.letIn()
+            var started = false
+            try {
+                return evalNested(holderSession) {
+                    started = true
+                    block()
+                }
+            } catch (e: CancellationException) {
+                // The holder ended before this evaluation began: ask again
+                if (started || !holderSession.ended) throw e
+                coroutineContext.ensureActive()
+            } finally {
+                if (letIn) holderSession.letOut()
+                EvaluationWaits.waitEnded(caller.waitNode, holder)
             }
         }
+    }
+
+    /** Runs an evaluation that a host function makes as a part of the evaluation of [session]. */
+    private suspend inline fun evalNested(
+        session: EvaluationSession,
+        crossinline block: () -> JsPromise,
+    ): Any? {
+        return try {
+            evalInSession(session, isRoot = false, block)
+        } catch (e: QuickJsException) {
+            coroutineContext.ensureActive()
+            if (isClosed) throw CancellationException("Already closed.")
+            if (pollInterrupt()) {
+                throw QuickJsInterruptedException(e.message)
+            }
+            throw e
+        }
+    }
+
+    /**
+     * Runs a root evaluation: one at a time, with its own time limit, interrupt and clean-up.
+     * [ended] is called when it is over, before another root evaluation can begin.
+     */
+    private suspend inline fun evalRoot(
+        crossinline block: () -> JsPromise,
+        noinline ended: () -> Unit,
+    ): Any? {
         return rootEvaluationMutex.withLock {
             evalException = null
             // A request made between evaluations may have fired in other JS calls.
@@ -663,14 +728,19 @@ actual class QuickJs private constructor(
             resetInterruptState(evaluationTimeoutMillis)
             // Cancellation alone can't stop busy JavaScript, so hook it up
             // to a native interrupt.
+            val session = EvaluationSession(this)
+            rootEvaluation.holder = session.waitNode
             val interruptOnCancel = Job(coroutineContext.job)
             interruptOnCancel.invokeOnCompletion { cause ->
                 if (cause is CancellationException) {
                     requestInterruptIfOpen()
+                    // Cancelled here too: an async function may keep this runtime's thread with
+                    // a busy script of another runtime, and cancelling it interrupts that script
+                    cancelAsyncJobsOf(session)
                 }
             }
             try {
-                evalInSession(EvaluationSession(), isRoot = true, block)
+                evalInSession(session, isRoot = true, block)
             } catch (e: QuickJsException) {
                 // Cancellation wins over the interrupt error
                 coroutineContext.ensureActive()
@@ -692,8 +762,19 @@ actual class QuickJs private constructor(
                         resetInterruptState(0L)
                     }
                 }
+                ended()
+                rootEvaluation.holder = null
             }
         }
+    }
+
+    /** Cancels the async functions of [session] that are still running. May be called on any thread. */
+    private fun cancelAsyncJobsOf(session: EvaluationSession) {
+        val jobs = jobsMutex.withLockSync {
+            // Not only the active ones: an async function is listed before it is started
+            asyncJobs.filter { it.session === session && !it.job.isCompleted }.map { it.job }
+        }
+        jobs.forEach { it.cancel() }
     }
 
     private fun requestInterruptIfOpen() {
@@ -780,7 +861,7 @@ actual class QuickJs private constructor(
             }
         } finally {
             // From here on no evaluation made by a host function of this one starts or goes on
-            if (isRoot) session.ended = true
+            if (isRoot) session.end()
             val promise = resultPromise
             val clearJobs = isRoot && pollInterrupt()
             if (promise != null || isRoot) {
@@ -790,7 +871,8 @@ actual class QuickJs private constructor(
                             evaluation?.let { session.evaluations.remove(it.promiseId) }
                         }
                         if (isRoot) {
-                            asyncJobs.filter { it.session === session && it.job.isActive }
+                            // Also one that is listed and not started yet
+                            asyncJobs.filter { it.session === session && !it.job.isCompleted }
                                 .map { it.job }
                         } else {
                             emptyList()
@@ -1085,18 +1167,54 @@ actual class QuickJs private constructor(
         var exception: Throwable? = null,
     )
 
-    private class EvaluationSession : AbstractCoroutineContextElement(Key) {
+    private class EvaluationSession(
+        /** The instance whose root evaluation this session was made for. */
+        val owner: QuickJs,
+    ) : AbstractCoroutineContextElement(Key) {
         val evaluations = mutableMapOf<Long, EvaluationState>()
         val unhandledRejections = linkedMapOf<Long, Throwable>()
 
-        /**
-         * Set when the root evaluation of this session begins its clean-up. Read with [jsMutex]
-         * held, so that an evaluation that was let in is over before the flags are reset.
-         */
-        @Volatile
-        var ended = false
+        /** What the host functions of this session wait for on other instances. */
+        val waitNode = EvaluationWaitNode(this)
 
-        companion object Key : CoroutineContext.Key<EvaluationSession>
+        /**
+         * How many evaluations of other instances run as a part of this one, or [ENDED] once
+         * the root evaluation of this session begins its clean-up.
+         */
+        private val letIn = MutableStateFlow(0)
+
+        /**
+         * Read with [jsMutex] held, so that an evaluation that was let in is over before the
+         * flags are reset.
+         */
+        val ended: Boolean get() = letIn.value == ENDED
+
+        /** Notes an evaluation of another instance as a part of this one, unless this one has ended. */
+        fun letIn(): Boolean {
+            while (true) {
+                val count = letIn.value
+                if (count == ENDED) return false
+                if (letIn.compareAndSet(count, count + 1)) return true
+            }
+        }
+
+        fun letOut() = letIn.update { if (it > 0) it - 1 else it }
+
+        /**
+         * Ends this session once the evaluations it let in are over: the end of this one must
+         * not end them. A cancelled session does not wait, they end with it.
+         */
+        suspend fun end() {
+            try {
+                while (!letIn.compareAndSet(0, ENDED)) letIn.first { it == 0 }
+            } catch (e: CancellationException) {
+                letIn.value = ENDED
+            }
+        }
+
+        companion object Key : CoroutineContext.Key<EvaluationSession> {
+            private const val ENDED = -1
+        }
     }
 
     actual companion object {

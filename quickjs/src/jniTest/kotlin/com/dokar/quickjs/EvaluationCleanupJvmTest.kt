@@ -21,8 +21,9 @@ class EvaluationCleanupJvmTest {
             val cancelledEvaluation = launch {
                 quickJs.evaluate<Any?>("await new Promise(() => {})")
             }
-            // Cancelled while it waits for the lock to register its result
-            val released = quickJs.holdJobsMutex(whileHeld = { cancelledEvaluation.cancel() })
+            // Cancelled while it waits for the lock to register its result. On a third thread:
+            // cancelling takes the lock too, to cancel the async functions of the evaluation
+            val released = quickJs.holdJobsMutex(whileHeld = { thread { cancelledEvaluation.cancel() } })
             runCurrent()
             assertTrue(released.get(), "The evaluation did not wait for the lock")
 
