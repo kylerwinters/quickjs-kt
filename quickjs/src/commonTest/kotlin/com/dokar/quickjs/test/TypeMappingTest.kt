@@ -399,6 +399,33 @@ class TypeMappingTest {
     }
 
     @Test
+    fun ktObjectUsedTwice() = runTest {
+        quickJs {
+            val shared = listOf(1, 2)
+            function("twice") { listOf(shared, shared) }
+            // Enough lists for two of them to have the same identity hash code on a JVM
+            function("many") { List(200_000) { listOf(it) } }
+
+            assertEquals("[[1,2],[1,2]]", evaluate<String>("JSON.stringify(twice())"))
+            assertEquals(200_000, evaluate<Int>("many().length"))
+        }
+    }
+
+    @Test
+    fun deeplyNestedValues() = runTest {
+        quickJs {
+            function("nested") {
+                var value: Any = 0
+                repeat(129) { value = listOf(value) }
+                value
+            }
+
+            assertFails { evaluate<Any?>("nested()") }
+                .also { assertContains(it.message!!, "128 levels deep") }
+        }
+    }
+
+    @Test
     fun typedParameters() = runTest {
         quickJs {
             function<String, String>("greet") { "Hello, $it!" }
