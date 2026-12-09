@@ -186,6 +186,24 @@ class TypeMappingTest {
     }
 
     @Test
+    fun jsArrayWithUnsupportedElement() = runTest {
+        quickJs {
+            assertFailsWith<QuickJsException> {
+                evaluate<Any?>(
+                    """
+                        globalThis.readSecond = false;
+                        new Proxy([1n, 2], {
+                            get(t, k) { if (k === '1') readSecond = true; return t[k]; }
+                        })
+                    """.trimIndent()
+                )
+            }
+            // The conversion ended at the BigInt
+            assertEquals(false, evaluate<Boolean>("readSecond"))
+        }
+    }
+
+    @Test
     fun jsPassesSets() = runTest {
         quickJs {
             function("sets") {

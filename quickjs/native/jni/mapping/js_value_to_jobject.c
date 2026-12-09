@@ -187,6 +187,12 @@ jobjectArray to_java_list(JNIEnv *env, JSContext *context, JSValue value) {
         JSValue val = JS_GetPropertyUint32(context, value, i);
         jobject item = js_value_to_jobject(env, context, val);
         JS_FreeValue(context, val);
+        if ((*env)->ExceptionCheck(env)) {
+            // The element cannot be converted: its error ends the conversion
+            (*env)->DeleteLocalRef(env, item);
+            (*env)->DeleteLocalRef(env, list);
+            return NULL;
+        }
         (*env)->CallBooleanMethod(env, list, list_add_method, item);
         (*env)->DeleteLocalRef(env, item);
     }
@@ -217,6 +223,14 @@ jobject to_java_set(JNIEnv *env, JSContext *context, JSValue set) {
         JSValue key = JS_GetPropertyStr(context, entry, "value");
 
         jobject java_key = js_value_to_jobject(env, context, key);
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->DeleteLocalRef(env, java_key);
+            (*env)->DeleteLocalRef(env, java_set);
+            java_set = NULL;
+            JS_FreeValue(context, key);
+            JS_FreeValue(context, entry);
+            break;
+        }
         // Set.add()
         (*env)->CallBooleanMethod(env, java_set, add_method, java_key);
         (*env)->DeleteLocalRef(env, java_key);
@@ -258,7 +272,20 @@ jobject to_java_map(JNIEnv *env, JSContext *context, JSValue map) {
         JSValue val = JS_GetPropertyUint32(context, entry_value, 1);
 
         jobject java_key = js_value_to_jobject(env, context, key);
-        jobject java_val = js_value_to_jobject(env, context, val);
+        jobject java_val = (*env)->ExceptionCheck(env)
+                           ? NULL
+                           : js_value_to_jobject(env, context, val);
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->DeleteLocalRef(env, java_key);
+            (*env)->DeleteLocalRef(env, java_val);
+            (*env)->DeleteLocalRef(env, java_map);
+            java_map = NULL;
+            JS_FreeValue(context, key);
+            JS_FreeValue(context, val);
+            JS_FreeValue(context, entry_value);
+            JS_FreeValue(context, entry);
+            break;
+        }
         // Map.put(k, v)
         jobject prev = (*env)->CallObjectMethod(env, java_map, put_method, java_key, java_val);
         if (prev != NULL) {
